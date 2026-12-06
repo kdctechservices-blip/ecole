@@ -22,9 +22,12 @@ import {
   X,
   Home,
   KeyRound,
+  Bell,
 } from 'lucide-react';
 import { useAuth } from '../../modules/auth/AuthContext';
 import { apiFetch } from '../../lib/api';
+import { useRealtimeUnread, isSupabaseConfigured } from '../../lib/realtime';
+import { supabaseDataService } from '../../lib/supabaseServices';
 import { hasPermission, ROLE_LABELS, type AppPermission } from '../../shared/rbac';
 import { Modal } from '../ui/Modal';
 import { PWAInstallButton } from '../../modules/pwa/PWAInstallButton';
@@ -65,7 +68,41 @@ export const AppShell: React.FC = () => {
   const [newPassword, setNewPassword] = useState('');
   const [pwMsg, setPwMsg] = useState<string | null>(null);
   const [pwErr, setPwErr] = useState<string | null>(null);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState<
+    Array<{ id: string; title: string; body: string; created_at: string; link?: string | null }>
+  >([]);
   const location = useLocation();
+
+  // Compteur non lu en temps réel (Supabase Realtime) ; repli neutre si non configuré
+  const { notifications: unreadNotifications } = useRealtimeUnread(user?.id ?? null);
+
+  const loadNotifications = async () => {
+    if (!user) return;
+    try {
+      const rows = await supabaseDataService.select<{
+        id: string;
+        title: string;
+        body: string;
+        created_at: string;
+        link: string | null;
+      }>('notifications', { user_id: user.id }, { order: 'created_at', ascending: false, limit: 10 });
+      setNotifications(rows);
+    } catch {
+      setNotifications([]);
+    }
+  };
+
+  const markAllRead = async () => {
+    if (!user) return;
+    try {
+      await supabaseDataService.update('notifications', { user_id: user.id }, { is_read: true });
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true } as never)));
+      void loadNotifications();
+    } catch {
+      // Ignore
+    }
+  };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -195,6 +232,61 @@ export const AppShell: React.FC = () => {
             </span>
           </div>
           <div className="flex items-center gap-3 shrink-0">
+            {isSupabaseConfigured && user && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !notifOpen;
+                    setNotifOpen(next);
+                    if (next) void loadNotifications();
+                  }}
+                  className="relative rounded-lg p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  aria-label="Notifications"
+                >
+                  <Bell className="h-4 w-4" />
+                  {unreadNotifications > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[10px] font-bold grid place-items-center">
+                      {unreadNotifications}
+                    </span>
+                  )}
+                </button>
+                {notifOpen && (
+                  <div className="absolute right-0 mt-2 w-80 max-w-[90vw] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-lg z-50 overflow-hidden">
+                    <div className="flex items-center justify-between px-3 py-2 border-b border-slate-100 dark:border-slate-800">
+                      <p className="text-xs font-semibold">Notifications</p>
+                      <button
+                        type="button"
+                        onClick={() => void markAllRead()}
+                        className="text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        Tout lire
+                      </button>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto">
+                      {notifications.length === 0 ? (
+                        <p className="px-3 py-4 text-xs text-slate-500 dark:text-slate-400">
+                          Aucune notification pour le moment
+                        </p>
+                      ) : (
+                        notifications.map((n) => (
+                          <div
+                            key={n.id}
+                            className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 last:border-0"
+                          >
+                            <p className="text-xs font-semibold">{n.title}</p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 break-words">{n.body}</p>
+                            <p className="text-[10px] text-slate-400 mt-0.5">
+                              {new Date(n.created_at).toLocaleString('fr-FR')}
+                            </p>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             <PWAInstallButton />
             <button
               type="button"

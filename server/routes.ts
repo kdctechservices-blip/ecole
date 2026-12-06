@@ -219,6 +219,101 @@ export function createApiRouter() {
     res.json({ token, user });
   });
 
+  /**
+   * Pont Supabase ⇄ API Express.
+   * Valide un token Supabase (JWT émis par Supabase Auth), récupère le contexte
+   * complet de l'utilisateur via l'RPC get_user_context (service_role), puis
+   * émet un token de session local pour l'API Express. Permet au front-end
+   * d'utiliser Supabase Auth tout en conservant l'API Express comme couche
+   * de données (mode SQLite reste le repli lorsque SUPABASE_* n'est pas configuré).
+   */
+  router.post('/auth/supabase-bridge', async (req, res) => {
+    const supabaseUrl = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '');
+    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (!supabaseUrl || !serviceRoleKey) {
+      res.status(503).json({ error: 'Supabase non configuré côté serveur (variables SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).' });
+      return;
+    }
+
+    const { supabaseToken } = req.body ?? {};
+    if (!supabaseToken || typeof supabaseToken !== 'string') {
+      res.status(400).json({ error: 'Token Supabase requis.' });
+      return;
+    }
+
+    // 1. Validation du JWT par l'API Auth Supabase
+    let authRes: Response;
+    try {
+      authRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
+        headers: {
+          Authorization: `Bearer ${supabaseToken}`,
+          apikey: serviceRoleKey,
+          'Content-Type': 'application/json',
+        },
+      });
+    } catch {
+      res.status(502).json({ error: 'Impossible de contacter Supabase (Auth).' });
+      return;
+    }
+    if (!authRes.ok) {
+      res.status(401).json({ error: 'Session Supabase invalide ou expirée.' });
+      return;
+    }
+    const authUser = (await authRes.json()) as { id?: string; email?: string };
+    if (!authUser.id) {
+      res.status(401).json({ error: 'Utilisateur Supabase introuvable.' });
+      return;
+    }
+
+    // 2. Contexte complet via RPC (service_role, SECURITY DEFINER)
+    let rpcRes: Response;
+    try {
+      rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_user_context`, {
+        method: 'POST',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify({ target_user_id: authUser.id }),
+      });
+    } catch {
+      res.status(502).json({ error: 'Impossible de contacter Supabase (PostgREST/RPC).' });
+      return;
+    }
+    if (!rpcRes.ok) {
+      res.status(502).json({ error: 'Récupération du contexte utilisateur impossible via Supabase.' });
+      return;
+    }
+    const rows = (await rpcRes.json()) as Array<Record<string, unknown>>;
+    const row = rows?.[0];
+    if (!row) {
+      res.status(401).json({ error: 'Profil utilisateur introuvable dans Supabase.' });
+      return;
+    }
+
+    const user: AuthedUser = {
+      id: String(row.id),
+      email: String(row.email ?? authUser.email ?? ''),
+      fullName: String(row.full_name ?? ''),
+      phone: row.phone == null ? null : String(row.phone),
+      roles: ((row.roles as string[] | null) ?? []) as RoleCode[],
+      isActive: Boolean(row.is_active),
+      mustChangePassword: Boolean(row.must_change_password),
+      staffId: (row.staff_id as string | null) ?? null,
+      guardianId: (row.guardian_id as string | null) ?? null,
+      studentId: (row.student_id as string | null) ?? null,
+    };
+    if (!user.isActive) {
+      res.status(403).json({ error: 'Compte désactivé.' });
+      return;
+    }
+
+    const token = signToken({ userId: user.id, email: user.email, exp: Date.now() + 1000 * 60 * 60 * 24 });
+    res.json({ token, user });
+  });
+
   router.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
     res.json({ user: req.user });
   });

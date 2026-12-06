@@ -19,6 +19,18 @@ EDUGEST est une application web et PWA installable (ordinateur, Android, iOS) d�
 - `npm run test` : Exécute les tests unitaires et d’intégration Vitest.
 - `npm run build` : Construit l’application et génère le Service Worker PWA.
 
+## Déploiement Supabase (projet `scolaire`)
+
+Le schéma est déployé sur le projet Supabase `scolaire` (`fkaxrzplbavsbzbvfrfv.supabase.co`) :
+
+- **Migrations appliquées** : `0001_initial_schema.sql` (53 tables), `0002_rls_policies.sql` (RLS + buckets `student-documents` / `staff-documents`), `0003_functions_triggers.sql` (protection des années clôturées, matricule, conflits d’emploi du temps), `0004_rls_photos_rpc_realtime.sql` (RLS complémentaire, bucket `photos`, RPC `needs_bootstrap` / `bootstrap_admin_assign` / `get_my_profile` / `get_my_roles` / `get_my_children`, verrouillage des trimestres, publication Realtime), `0005_user_context_rpc.sql` (RPC `get_user_context` — pont serveur).
+- **Storage** : buckets privés `photos`, `student-documents`, `staff-documents` avec politiques RLS.
+- **Realtime** : publication `supabase_realtime` sur `messages`, `notifications`, `attendance_records`.
+- **Edge Functions** : `publish-report-cards` et `record-payment` (vérification JWT activée).
+- **Auth** : pont `POST /api/auth/supabase-bridge` côté Express — valide un JWT Supabase, récupère le contexte utilisateur via l'RPC `get_user_context` (service_role) et émet un token de session local. Le mode SQLite local reste le repli lorsque `VITE_SUPABASE_URL` n'est pas renseigné.
+
+La configuration se fait dans un fichier `.env` (gitignoré) — voir `.env.example`.
+
 ## Documentation complémentaire
 
 - [Rôles et Permissions RBAC](docs/ROLES_AND_PERMISSIONS.md)

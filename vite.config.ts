@@ -103,6 +103,11 @@ export default defineConfig(() => {
     server: {
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // Hôtes de preview (Arena/E2B) : autoriser tout *.e2b.app
+      allowedHosts: ['.e2b.app'],
+    },
+    preview: {
+      allowedHosts: ['.e2b.app'],
     },
   };
 });
