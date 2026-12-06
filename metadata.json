@@ -1,0 +1,6 @@
+{
+  "name": "EDUGEST — Gestion Scolaire Intégrée",
+  "description": "ERP scolaire complet pour la gestion pédagogique, administrative et financière des établissements (Maternelle au Lycée).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
