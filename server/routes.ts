@@ -242,7 +242,7 @@ export function createApiRouter() {
     }
 
     // 1. Validation du JWT par l'API Auth Supabase
-    let authRes: Response;
+    let authRes: globalThis.Response;
     try {
       authRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
         headers: {
@@ -266,7 +266,7 @@ export function createApiRouter() {
     }
 
     // 2. Contexte complet via RPC (service_role, SECURITY DEFINER)
-    let rpcRes: Response;
+    let rpcRes: globalThis.Response;
     try {
       rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_user_context`, {
         method: 'POST',
@@ -463,16 +463,24 @@ export function createApiRouter() {
     const yearId =
       (req.query.yearId as string) ||
       (sqlite.prepare("SELECT id FROM academic_years WHERE status = 'active' LIMIT 1").get() as { id: string } | undefined)?.id;
+    const termId = (req.query.termId as string) || '';
+    const classId = (req.query.classId as string) || '';
 
     if (!yearId) {
       res.json({ empty: true });
       return;
     }
 
+    const classFilter = `(? = '' OR e.class_id = ?)`;
+    const attClassFilter = `(? = '' OR class_id = ?)`;
+
     const totalStudents = (
       sqlite
-        .prepare("SELECT COUNT(*) as c FROM enrollments e JOIN students s ON s.id = e.student_id WHERE e.academic_year_id = ? AND e.status = 'active' AND s.status = 'active'")
-        .get(yearId) as { c: number }
+        .prepare(
+          `SELECT COUNT(*) as c FROM enrollments e JOIN students s ON s.id = e.student_id
+           WHERE e.academic_year_id = ? AND e.status = 'active' AND s.status = 'active' AND ${classFilter}`
+        )
+        .get(yearId, classId) as { c: number }
     ).c;
 
     const totalStaff = (sqlite.prepare("SELECT COUNT(*) as c FROM staff WHERE status = 'active'").get() as { c: number }).c;
@@ -484,21 +492,23 @@ export function createApiRouter() {
         LEFT JOIN levels lv ON lv.cycle_id = cy.id
         LEFT JOIN classes cl ON cl.level_id = lv.id AND cl.academic_year_id = ?
         LEFT JOIN enrollments e ON e.class_id = cl.id AND e.status = 'active'
+        WHERE ${classFilter}
         GROUP BY cy.id, cy.name
         ORDER BY cy.order_index
       `)
-      .all(yearId);
+      .all(yearId, classId) as { name: string; value: number }[];
+    const byCycleData = byCycle;
 
     const byClass = sqlite
       .prepare(`
         SELECT cl.name as name, cl.capacity as capacity, COUNT(e.id) as enrolled
         FROM classes cl
         LEFT JOIN enrollments e ON e.class_id = cl.id AND e.status = 'active'
-        WHERE cl.academic_year_id = ?
+        WHERE cl.academic_year_id = ? AND (? = '' OR cl.id = ?)
         GROUP BY cl.id, cl.name, cl.capacity
         ORDER BY cl.name
       `)
-      .all(yearId);
+      .all(yearId, classId, classId);
 
     const attStats = sqlite
       .prepare(`
@@ -508,9 +518,9 @@ export function createApiRouter() {
           SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) as absent_count,
           SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) as late_count
         FROM attendance_records
-        WHERE academic_year_id = ?
+        WHERE academic_year_id = ? AND ${attClassFilter}
       `)
-      .get(yearId) as { total: number; present_count: number; absent_count: number; late_count: number };
+      .get(yearId, classId) as { total: number; present_count: number; absent_count: number; late_count: number };
 
     const attendanceRate = attStats.total > 0 ? Math.round(((attStats.present_count + attStats.late_count) / attStats.total) * 100) : 100;
 
@@ -540,11 +550,11 @@ export function createApiRouter() {
         FROM enrollments e
         JOIN students s ON s.id = e.student_id
         JOIN classes cl ON cl.id = e.class_id
-        WHERE e.academic_year_id = ?
+        WHERE e.academic_year_id = ? AND ${classFilter}
         ORDER BY e.enrollment_date DESC, s.created_at DESC
         LIMIT 6
       `)
-      .all(yearId);
+      .all(yearId, classId);
 
     const announcements = sqlite.prepare('SELECT * FROM announcements ORDER BY created_at DESC LIMIT 4').all();
     const lowStock = sqlite.prepare('SELECT id, name, quantity, min_threshold FROM inventory_items WHERE quantity <= min_threshold').all();
@@ -555,23 +565,207 @@ export function createApiRouter() {
         FROM grades g
         JOIN evaluations ev ON ev.id = g.evaluation_id
         JOIN classes cl ON cl.id = ev.class_id
-        WHERE ev.academic_year_id = ? AND g.is_absent = 0 AND g.score IS NOT NULL
+        WHERE ev.academic_year_id = ?
+          AND g.is_absent = 0 AND g.score IS NOT NULL
+          AND (? = '' OR ev.term_id = ?)
+          AND (? = '' OR ev.class_id = ?)
         GROUP BY cl.id, cl.name
+        ORDER BY average DESC
       `)
-      .all(yearId);
+      .all(yearId, termId, termId, classId, classId);
 
     res.json({
       totalStudents,
       totalStaff,
       attendanceRate,
       attendanceStats: attStats,
-      byCycle,
+      byCycle: byCycleData,
       byClass,
       classPerformance,
       finance,
       recentStudents,
       announcements,
       alerts: lowStock,
+    });
+  });
+
+  // --- DASHBOARDS SPÉCIALISÉS (tableaux de bord par profil) ---
+
+  // Comptable / Caissier : trésorerie du jour
+  router.get('/dashboard/finance', requireAuth, requirePerm('finance.view'), (req: AuthedRequest, res) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const yearId = (req.query.yearId as string) || '';
+
+    const todayPayments = sqlite
+      .prepare(`
+        SELECT COALESCE(SUM(amount), 0) as collected, COUNT(*) as count
+        FROM payments WHERE status = 'confirmed' AND substr(paid_at, 1, 10) = ?
+        ${yearId ? 'AND academic_year_id = ?' : ''}
+      `)
+      .get(...(yearId ? [today, yearId] : [today])) as { collected: number; count: number };
+
+    const todayExpenses = sqlite
+      .prepare(`
+        SELECT COALESCE(SUM(amount), 0) as spent, COUNT(*) as count
+        FROM expenses WHERE expense_date = ?
+        ${yearId ? 'AND academic_year_id = ?' : ''}
+      `)
+      .get(...(yearId ? [today, yearId] : [today])) as { spent: number; count: number };
+
+    const openSession = sqlite
+      .prepare("SELECT id, cashier_id, opened_at, opening_balance FROM cash_sessions WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1")
+      .get() as { id: string; cashier_id: string; opened_at: string; opening_balance: number } | undefined;
+
+    const todaySessions = sqlite
+      .prepare("SELECT COUNT(*) as c FROM cash_sessions WHERE substr(opened_at, 1, 10) = ?")
+      .get(today) as { c: number };
+
+    const unpaidByClass = sqlite
+      .prepare(`
+        SELECT cl.name as class_name, COALESCE(SUM(sf.gross_amount - sf.discount_amount), 0) as unpaid
+        FROM student_fees sf
+        JOIN enrollments e ON e.student_id = sf.student_id AND e.status = 'active'
+        JOIN classes cl ON cl.id = e.class_id
+        WHERE sf.status IN ('pending', 'partial')
+        ${yearId ? 'AND sf.academic_year_id = ?' : ''}
+        GROUP BY cl.id, cl.name
+        ORDER BY unpaid DESC
+        LIMIT 10
+      `)
+      .all(...(yearId ? [yearId] : [])) as Array<{ class_name: string; unpaid: number }>;
+
+    res.json({
+      today,
+      cash: {
+        collectedToday: todayPayments.collected,
+        paymentsToday: todayPayments.count,
+        spentToday: todayExpenses.spent,
+        expensesToday: todayExpenses.count,
+        balanceToday: todayPayments.collected - todayExpenses.spent,
+        openSession,
+        sessionsToday: todaySessions.c,
+      },
+      unpaidByClass,
+    });
+  });
+
+  // Surveillant général : absences à justifier
+  router.get('/dashboard/supervision', requireAuth, requirePerm('attendance.record'), (req: AuthedRequest, res) => {
+    const yearId = (req.query.yearId as string) || '';
+    const yearFilter = yearId ? 'AND ar.academic_year_id = ?' : '';
+    const yearParam = yearId ? [yearId] : [];
+
+    const pendingJustifications = sqlite
+      .prepare(`
+        SELECT aj.id, aj.reason, aj.submitted_by, aj.document_path, aj.approval_status,
+               aj.created_at, s.first_name, s.last_name, s.matricule, cl.name as class_name
+        FROM absence_justifications aj
+        JOIN attendance_records ar ON ar.id = aj.attendance_id
+        JOIN students s ON s.id = ar.student_id
+        JOIN classes cl ON cl.id = ar.class_id
+        WHERE aj.approval_status = 'pending'
+        ${yearFilter}
+        ORDER BY aj.created_at DESC
+        LIMIT 20
+      `)
+      .all(...yearParam);
+
+    const absenceStats = sqlite
+      .prepare(`
+        SELECT
+          COUNT(*) as total,
+          SUM(CASE WHEN ar.status = 'absent' THEN 1 ELSE 0 END) as absent_count,
+          SUM(CASE WHEN ar.status = 'late' THEN 1 ELSE 0 END) as late_count,
+          SUM(CASE WHEN ar.status = 'excused' THEN 1 ELSE 0 END) as excused_count
+        FROM attendance_records ar
+        WHERE ar.status IN ('absent', 'late', 'excused')
+        ${yearFilter}
+      `)
+      .get(...yearParam) as { total: number; absent_count: number; late_count: number; excused_count: number };
+
+    const absencesByClass = sqlite
+      .prepare(`
+        SELECT cl.name as class_name, COUNT(*) as count
+        FROM attendance_records ar
+        JOIN classes cl ON cl.id = ar.class_id
+        WHERE ar.status IN ('absent', 'late')
+        ${yearFilter}
+        GROUP BY cl.id, cl.name
+        ORDER BY count DESC
+        LIMIT 10
+      `)
+      .all(...yearParam) as Array<{ class_name: string; count: number }>;
+
+    res.json({
+      counts: {
+        absent: absenceStats.absent_count,
+        late: absenceStats.late_count,
+        excused: absenceStats.excused_count,
+        pendingJustifications: pendingJustifications.length,
+      },
+      pendingJustifications,
+      absencesByClass,
+    });
+  });
+
+  // Enseignant : évaluations en attente
+  router.get('/dashboard/teaching', requireAuth, requirePerm('grades.entry'), (req: AuthedRequest, res) => {
+    const staffId = req.user!.staffId;
+    if (!staffId) {
+      res.json({ empty: true, staffId: null });
+      return;
+    }
+    const yearId = (req.query.yearId as string) || '';
+    const yearFilter = yearId ? 'AND ev.academic_year_id = ?' : '';
+    const yearParam = yearId ? [yearId] : [];
+
+    const pendingEvaluations = sqlite
+      .prepare(`
+        SELECT ev.id, ev.title, ev.eval_type, ev.eval_date, ev.status, ev.max_score,
+               cl.name as class_name, s.name as subject_name
+        FROM evaluations ev
+        JOIN classes cl ON cl.id = ev.class_id
+        JOIN subjects s ON s.id = ev.subject_id
+        WHERE ev.teacher_staff_id = ? AND ev.status IN ('draft', 'submitted')
+        ${yearFilter}
+        ORDER BY ev.eval_date DESC
+        LIMIT 20
+      `)
+      .all(staffId, ...yearParam);
+
+    const counts = sqlite
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN ev.status = 'draft' THEN 1 ELSE 0 END) as draft,
+          SUM(CASE WHEN ev.status = 'submitted' THEN 1 ELSE 0 END) as submitted,
+          SUM(CASE WHEN ev.status = 'validated' THEN 1 ELSE 0 END) as validated,
+          SUM(CASE WHEN ev.status = 'published' THEN 1 ELSE 0 END) as published
+        FROM evaluations ev
+        WHERE ev.teacher_staff_id = ?
+        ${yearFilter}
+      `)
+      .get(staffId, ...yearParam) as { draft: number; submitted: number; validated: number; published: number };
+
+    const pendingGrades = sqlite
+      .prepare(`
+        SELECT COUNT(*) as c
+        FROM grades g
+        JOIN evaluations ev ON ev.id = g.evaluation_id
+        WHERE ev.teacher_staff_id = ? AND g.status IN ('draft', 'submitted')
+        ${yearFilter}
+      `)
+      .get(staffId, ...yearParam) as { c: number };
+
+    res.json({
+      staffId,
+      counts: {
+        draft: counts.draft ?? 0,
+        submitted: counts.submitted ?? 0,
+        validated: counts.validated ?? 0,
+        published: counts.published ?? 0,
+        pendingGrades: pendingGrades.c,
+      },
+      pendingEvaluations,
     });
   });
 
